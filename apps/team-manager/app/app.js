@@ -1589,6 +1589,12 @@ function setSpecialDaysVisibility(visible) {
 }
 function toggleSpecialDayFields() {
   const recurring = document.getElementById('special-day-kind')?.value !== 'oneOff';
+  const monthDayInput = document.getElementById('special-day-month-day');
+  const dateInput = document.getElementById('special-day-date');
+  if (recurring && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.value)) {
+    const [, month, day] = dateInput.value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    monthDayInput.value = `${day}-${month}`;
+  }
   document.getElementById('special-day-recurring-fields').style.display = recurring ? 'grid' : 'none';
   document.getElementById('special-day-oneoff-fields').style.display = recurring ? 'none' : 'block';
 }
@@ -3532,11 +3538,12 @@ let rotationDragSelection = null;
 let nextEmpId = 1, nextActId = 1, nextStatusId = 1, nextCatId = 1;
 
 let pickerEmpId = null, pickerDate = null, pickerSelectedStatus = null;
+let pickerEmpIds = [];
 let pickerStatusLifecycle = 'confirmed';
 let pickerDates = [];
 let pendingActivityPreset = null;
 let quickActivityTypeReturn = false;
-let cellSelection = { active: false, empId: null, startDate: null, endDate: null, dates: [] };
+let cellSelection = { active: false, empId: null, employeeIds: [], startRowIndex: null, endRowIndex: null, startDate: null, endDate: null, dates: [] };
 let activityRangeSelection = { active: false, rowKey: null, startDate: null, endDate: null, dates: [] };
 let holidayRangeSelection = { active: false, startDate: null, endDate: null, dates: [] };
 let pendingHolidayRange = null;
@@ -6842,15 +6849,17 @@ function handleActivityCellClick(event, actId) {
   openActModal(actId);
 }
 function paintCellSelection() {
-  if (cellSelection.empId === null) return;
-  const start = cellSelection.startDate <= cellSelection.endDate ? cellSelection.startDate : cellSelection.endDate;
-  const end = cellSelection.startDate <= cellSelection.endDate ? cellSelection.endDate : cellSelection.startDate;
-  document.querySelectorAll(`td.status-cell[data-empid="${cellSelection.empId}"]`).forEach(cell => {
-    cell.classList.toggle('cell-selected', cell.dataset.date >= start && cell.dataset.date <= end);
+  if (!cellSelection.employeeIds.length) return;
+  const dates = cellSelection.dates.length ? cellSelection.dates : [cellSelection.startDate];
+  const start = dates[0] <= dates[dates.length - 1] ? dates[0] : dates[dates.length - 1];
+  const end = dates[0] <= dates[dates.length - 1] ? dates[dates.length - 1] : dates[0];
+  const selectedEmployees = new Set(cellSelection.employeeIds);
+  document.querySelectorAll('td.status-cell').forEach(cell => {
+    cell.classList.toggle('cell-selected', selectedEmployees.has(Number(cell.dataset.empid)) && cell.dataset.date >= start && cell.dataset.date <= end);
   });
 }
 function clearCellSelection() {
-  cellSelection = { active: false, empId: null, startDate: null, endDate: null, dates: [] };
+  cellSelection = { active: false, empId: null, employeeIds: [], startRowIndex: null, endRowIndex: null, startDate: null, endDate: null, dates: [] };
   document.querySelectorAll('.cell-selected').forEach(cell => cell.classList.remove('cell-selected'));
 }
 function cellFromEl(el) {
@@ -6861,12 +6870,20 @@ function onDragMove(event) {
   const el = document.elementFromPoint(event.clientX, event.clientY);
   const cell = cellFromEl(el);
   if (!cell) return;
-  const empId = +cell.dataset.empid;
   const date = cell.dataset.date;
-  if (!date || empId !== cellSelection.empId) return;
-  if (date === cellSelection.endDate) return;
+  const row = cell.closest('.schedule-employee-row');
+  const rows = [...document.querySelectorAll('.schedule-employee-row')];
+  const rowIndex = rows.indexOf(row);
+  if (!date || rowIndex < 0) return;
+  if (date === cellSelection.endDate && rowIndex === cellSelection.endRowIndex) return;
   cellSelection.endDate = date;
+  cellSelection.endRowIndex = rowIndex;
   cellSelection.dates = datesBetween(cellSelection.startDate, date);
+  const startRow = Math.min(cellSelection.startRowIndex, rowIndex);
+  const endRow = Math.max(cellSelection.startRowIndex, rowIndex);
+  cellSelection.employeeIds = rows.slice(startRow, endRow + 1)
+    .map(employeeRow => Number(employeeRow.dataset.employeeId))
+    .filter(id => Number.isFinite(id));
   paintCellSelection();
 }
 function finishCellSelection(event) {
@@ -6875,10 +6892,10 @@ function finishCellSelection(event) {
   document.removeEventListener('pointercancel', finishCellSelection);
   if (!cellSelection.active) return;
   cellSelection.active = false;
-  if (event.type === 'pointercancel' || cellSelection.dates.length < 2) return;
-  const empId = cellSelection.empId;
+  if (event.type === 'pointercancel' || (cellSelection.dates.length < 2 && cellSelection.employeeIds.length < 2)) return;
+  const empIds = [...cellSelection.employeeIds];
   const dates = [...cellSelection.dates];
-  _showPicker(event, empId, dates);
+  _showPicker(event, empIds[0], dates, empIds);
   suppressCellClick = true;
 }
 function startCellSelection(event, empId, date) {
@@ -6887,7 +6904,9 @@ function startCellSelection(event, empId, date) {
   event.currentTarget.setPointerCapture(event.pointerId);
   suppressCellClick = false;
   pendingRangeSelection = null;
-  cellSelection = { active: true, empId, startDate: date, endDate: date, dates: [date] };
+  const row = event.currentTarget.closest('.schedule-employee-row');
+  const startRowIndex = [...document.querySelectorAll('.schedule-employee-row')].indexOf(row);
+  cellSelection = { active: true, empId, employeeIds: [empId], startRowIndex, endRowIndex: startRowIndex, startDate: date, endDate: date, dates: [date] };
   paintCellSelection();
   document.addEventListener('pointermove',   onDragMove);
   document.addEventListener('pointerup',     finishCellSelection);
@@ -6943,8 +6962,9 @@ function startHolidayRangeSelection(event, date) {
 }
 
 // ═══ STATUS PICKER ═══════════════════════════════════════════════════════════
-function _showPicker(event, empId, dates) {
+function _showPicker(event, empId, dates, selectedEmpIds = [empId]) {
   pickerEmpId = empId;
+  pickerEmpIds = [...new Set(selectedEmpIds.map(Number))];
   pickerDates = dates;
   pickerDate = dates[0];
   pickerSelectedStatus = null;
@@ -6952,7 +6972,10 @@ function _showPicker(event, empId, dates) {
   const dateLabel = pickerDates.length > 1
     ? `${fmtMed(pickerDates[0])} – ${fmtMed(pickerDates[pickerDates.length - 1])} (${pickerDates.length} days)`
     : fmtMed(pickerDate);
-  document.getElementById('pk-head').innerHTML = `<b>${esc(emp?.name || '')}</b>${dateLabel}`;
+  const employeeLabel = pickerEmpIds.length > 1
+    ? `${pickerEmpIds.length} personnel selected`
+    : esc(emp?.name || '');
+  document.getElementById('pk-head').innerHTML = `<b>${employeeLabel}</b>${pickerEmpIds.length > 1 ? `${dateLabel} · Status applies to all selected personnel.` : dateLabel}`;
 
   const acts = activities.filter(act => actParticipantIds(act).includes(empId) && pickerDates.some(date => date >= act.startDate && date <= act.endDate));
   const entry = getEntryObj(`${empId}_${pickerDate}`);
@@ -7081,6 +7104,14 @@ function _showPicker(event, empId, dates) {
     sect.innerHTML = eligibleDates.length ? `<div class="pk-sep"></div><div class="pk-label">Check-off</div><div class="pk-shift-box"><div class="pk-shift-title"><span>${pickerDates.length > 1 ? `${eligibleDates.length} selected cells` : 'Schedule cell'}</span></div><div class="pk-save-row"><button class="pk-chip${checkedCount ? ' sel' : ''}" onclick="toggleHostedOperationalChecks(${empId},${datesArgument})">${allChecked ? (pickerDates.length > 1 ? 'Revoke selected checks' : '✓ Checked') : (pickerDates.length > 1 ? `Check off ${eligibleDates.length} selected cells` : 'Check off cell')}</button></div></div>` : '<div class="form-hint">This cell is empty.</div>';
   }
 
+  if (pickerEmpIds.length > 1) {
+    document.getElementById('pk-note-section').innerHTML = '';
+    document.getElementById('pk-overtime-section').innerHTML = '';
+    document.getElementById('pk-shift-section').innerHTML = '';
+    document.getElementById('pk-save-status-state').style.display = 'none';
+    document.getElementById('pk-add-activity-btn').style.display = 'none';
+    document.getElementById('pk-clear-btn').style.display = 'none';
+  }
   const picker = document.getElementById('picker');
   picker.classList.add('open');
   const pad = 8;
@@ -7335,6 +7366,7 @@ async function removeSelectedStatus() {
 async function saveWithDuration(durationType) {
   if (pickerEmpId == null || !pickerDate || !pickerSelectedStatus) return;
   if (hostedMode && hostedUser?.role === 'viewer') { showToast('Read-only users cannot modify the Schedule.', 3500); return; }
+  const selectedEmpIds = pickerEmpIds.length ? pickerEmpIds : [pickerEmpId];
   let time = null;
   if (durationType === 'time') {
     time = document.getElementById('pk-time').value.trim();
@@ -7343,6 +7375,10 @@ async function saveWithDuration(durationType) {
   const dates = pickerDates.length ? pickerDates : [pickerDate];
   const selectedStatusDefinition = siFor(pickerSelectedStatus);
   if (selectedStatusDefinition?.isAbsence && pickerStatusLifecycle === 'planned' && hostedMode && hostedUser?.role === 'viewer') { showToast('Read-only users cannot plan or request absence.', 3500); return; }
+  if (selectedEmpIds.length > 1 && selectedStatusDefinition?.isAbsence && selectedStatusDefinition.requiresApproval === true && pickerStatusLifecycle === 'planned') {
+    showToast('Approval-required absence requests must be submitted one person at a time.', 4000);
+    return;
+  }
   const existingSelectedEntry = dates.length === 1 ? getEntryObj(`${pickerEmpId}_${dates[0]}`) : null;
   const editingExistingEntry = existingSelectedEntry?.status === pickerSelectedStatus;
   if (!editingExistingEntry && selectedStatusDefinition?.isAbsence && selectedStatusDefinition.requiresApproval === true && pickerStatusLifecycle === 'planned') {
@@ -7355,13 +7391,15 @@ async function saveWithDuration(durationType) {
     return;
   }
   await mutateState('saveWithDuration', () => {
-    for (const date of dates) {
-      const key = `${pickerEmpId}_${date}`;
-      const existing = getEntryObj(key);
-      entriesMap[key] = { status: pickerSelectedStatus, durationType, time, lifecycle: pickerStatusLifecycle, ...(existing?.workCodeId ? { workCodeId: existing.workCodeId } : {}) };
+    for (const empId of selectedEmpIds) {
+      for (const date of dates) {
+        const key = `${empId}_${date}`;
+        const existing = getEntryObj(key);
+        entriesMap[key] = { status: pickerSelectedStatus, durationType, time, lifecycle: pickerStatusLifecycle, ...(existing?.workCodeId ? { workCodeId: existing.workCodeId } : {}) };
+      }
     }
   });
-  dates.forEach(date => updateCell(pickerEmpId, date));
+  selectedEmpIds.forEach(empId => dates.forEach(date => updateCell(empId, date)));
   closePicker();
 }
 function parseOvertimeHours(value) {
@@ -7490,7 +7528,7 @@ async function saveShiftCustom(empId, date, actId) {
 }
 function closePicker() {
   document.getElementById('picker').classList.remove('open');
-  pickerEmpId = null; pickerDate = null; pickerDates = []; pickerSelectedStatus = null;
+  pickerEmpId = null; pickerEmpIds = []; pickerDate = null; pickerDates = []; pickerSelectedStatus = null;
   clearCellSelection();
 }
 document.addEventListener('click', e => {
@@ -7973,7 +8011,7 @@ function updateMeetingTypeColorPreview() {
   if (preview) preview.innerHTML = type ? `<span class="meeting-type-color-swatch" style="--meeting-color:${esc(type.color)}"></span><b>${esc(type.name)}</b>` : '';
 }
 function openMeetingEditor(id = '') {
-  if (!['admin', 'planner'].includes(hostedUser?.role)) { showToast('You do not have permission to edit meetings.', 3500); return; }
+  if (hostedMode && !['admin', 'planner'].includes(hostedUser?.role)) { showToast('You do not have permission to edit meetings.', 3500); return; }
   const meeting = meetings.find(item => item.id === String(id));
   document.getElementById('meeting-id').value = meeting?.id || '';
   document.getElementById('meeting-modal-title').textContent = meeting ? 'Edit meeting series' : 'Add meeting';
