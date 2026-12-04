@@ -172,7 +172,7 @@ let appSettings = {
   workCodes: [],
   shiftTemplates: [],
   summaryColumns: null,
-  securityLabel: { enabled: false, text: 'CONFIDENTIAL', color: '#dc2626' },
+  securityLabel: { enabled: false, text: '', color: '#dc2626' },
   shiftRotationEnabled: false,
   shiftRotationRanges: { normal: '0730-1500', day: '0730-2400', evening: '1200-2000', night: '0000-0730' },
   shiftRotationColors: { normal: '#64748b', day: '#f59e0b', evening: '#14b8a6', night: '#3b82f6', turn: '#8b5cf6', leave: '#b45309', overtime: '#dc2626' },
@@ -228,11 +228,11 @@ function normalizeSummaryColumns(value) {
 }
 
 function normalizeSecurityLabel(value) {
-  const fallback = { enabled: false, text: 'CONFIDENTIAL', color: '#dc2626' };
+  const fallback = { enabled: false, text: '', color: '#dc2626' };
   if (!value || typeof value !== 'object') return { ...fallback };
   return {
     enabled: value.enabled === true,
-    text: typeof value.text === 'string' && value.text.trim() ? value.text.trim().slice(0, 32) : fallback.text,
+    text: typeof value.text === 'string' ? value.text.trim().slice(0, 32) : fallback.text,
     color: normalizeHexColor(value.color, fallback.color),
   };
 }
@@ -3526,6 +3526,7 @@ let meetingsTypeFilter = '';
 let meetingParticipantSelection = new Set();
 let meetingParticipantSearch = '';
 let meetingParticipantFilter = '';
+let meetingParticipantHierarchyFilters = { department: '', section: '', process: '', team: '', search: '' };
 let appZoom = 100;
 let collapsedGridSections = { activities: false, holidays: false, employees: false };
 
@@ -3539,6 +3540,7 @@ let nextEmpId = 1, nextActId = 1, nextStatusId = 1, nextCatId = 1;
 
 let pickerEmpId = null, pickerDate = null, pickerSelectedStatus = null;
 let pickerEmpIds = [];
+let pickerResizeObserver = null;
 let pickerStatusLifecycle = 'confirmed';
 let pickerDates = [];
 let pendingActivityPreset = null;
@@ -7108,7 +7110,6 @@ function _showPicker(event, empId, dates, selectedEmpIds = [empId]) {
     document.getElementById('pk-note-section').innerHTML = '';
     document.getElementById('pk-overtime-section').innerHTML = '';
     document.getElementById('pk-shift-section').innerHTML = '';
-    document.getElementById('pk-save-status-state').style.display = 'none';
     document.getElementById('pk-add-activity-btn').style.display = 'none';
     document.getElementById('pk-clear-btn').style.display = 'none';
   }
@@ -7124,8 +7125,23 @@ function _showPicker(event, empId, dates, selectedEmpIds = [empId]) {
   const left = preferredLeft + pw <= window.innerWidth - pad
     ? preferredLeft
     : (anchor ? anchor.left - pw - 6 : (event?.clientX || window.innerWidth / 2) - pw);
+  const viewportHeight = document.documentElement.clientHeight || window.innerHeight;
+  const availableHeight = Math.max(160, viewportHeight - (pad * 2));
+  picker.style.maxHeight = `${availableHeight}px`;
   picker.style.left = Math.max(pad, Math.min(left, window.innerWidth - pw - pad)) + 'px';
-  picker.style.top = Math.max(pad, Math.min(anchor?.top ?? (event?.clientY || window.innerHeight / 2), window.innerHeight - ph - pad)) + 'px';
+  const pickerHeight = picker.getBoundingClientRect().height;
+  const preferredTop = anchor?.top ?? (event?.clientY || viewportHeight / 2);
+  picker.style.top = `${Math.max(pad, Math.min(preferredTop, viewportHeight - pickerHeight - pad))}px`;
+  pickerResizeObserver?.disconnect();
+  pickerResizeObserver = new ResizeObserver(() => {
+    if (!picker.classList.contains('open')) return;
+    const height = picker.getBoundingClientRect().height;
+    const top = Number.parseFloat(picker.style.top) || pad;
+    if (top + height > viewportHeight - pad) {
+      picker.style.top = `${Math.max(pad, viewportHeight - height - pad)}px`;
+    }
+  });
+  pickerResizeObserver.observe(picker);
 }
 function openActivityFromSelection() {
   if (!pickerDates.length) return;
@@ -7331,19 +7347,26 @@ function updatePickerStatusLifecycle() {
   if (hint) hint.textContent = pickerStatusLifecycle === 'planned'
     ? 'Planned statuses are informational only and do not affect workload or availability.'
     : 'Confirmed statuses affect workload and availability.';
-  const saveState = document.getElementById('pk-save-status-state');
-  const existing = pickerEmpId != null ? getEntryObj(`${pickerEmpId}_${pickerDate}`) : null;
-  if (saveState) saveState.style.display = pickerSelectedStatus && existing?.status === pickerSelectedStatus && (existing.lifecycle || 'confirmed') !== pickerStatusLifecycle ? 'inline-flex' : 'none';
+  document.getElementById('pk-save-status-state')?.remove();
 }
-function setPickerStatusLifecycle(lifecycle) {
-  pickerStatusLifecycle = lifecycle === 'planned' ? 'planned' : 'confirmed';
+async function setPickerStatusLifecycle(lifecycle) {
+  const nextLifecycle = lifecycle === 'planned' ? 'planned' : 'confirmed';
+  const selectedEmpIds = pickerEmpIds.length ? pickerEmpIds : [pickerEmpId];
+  const dates = pickerDates.length ? pickerDates : [pickerDate];
+  const existingEntries = selectedEmpIds.flatMap(empId => dates.map(date => ({ empId, date, entry: getEntryObj(`${empId}_${date}`) })))
+    .filter(item => item.entry?.status === pickerSelectedStatus);
+  const hasLifecycleChange = existingEntries.some(item => (item.entry.lifecycle || 'confirmed') !== nextLifecycle);
+  pickerStatusLifecycle = nextLifecycle;
   updatePickerStatusLifecycle();
-}
-async function savePickerStatusLifecycle() {
-  if (pickerEmpId == null || !pickerDate || !pickerSelectedStatus) return;
-  const existing = getEntryObj(`${pickerEmpId}_${pickerDate}`);
-  if (!existing || existing.status !== pickerSelectedStatus) return;
-  await saveWithDuration(existing.durationType === 'time' ? 'time' : existing.durationType === '24hours' ? '24hours' : 'fullday');
+  if (pickerEmpId == null || !pickerSelectedStatus || !hasLifecycleChange) return;
+  if (hostedMode && hostedUser?.role === 'viewer') { showToast('Read-only users cannot modify the Schedule.', 3500); return; }
+  await mutateState('setPickerStatusLifecycle', () => {
+    existingEntries.forEach(({ empId, date, entry }) => {
+      entriesMap[`${empId}_${date}`] = { ...entry, lifecycle: nextLifecycle };
+    });
+  });
+  existingEntries.forEach(({ empId, date }) => updateCell(empId, date));
+  closePicker();
 }
 async function removeSelectedStatus() {
   if (pickerEmpId == null || !pickerDate) return;
@@ -7528,6 +7551,8 @@ async function saveShiftCustom(empId, date, actId) {
 }
 function closePicker() {
   document.getElementById('picker').classList.remove('open');
+  pickerResizeObserver?.disconnect();
+  pickerResizeObserver = null;
   pickerEmpId = null; pickerEmpIds = []; pickerDate = null; pickerDates = []; pickerSelectedStatus = null;
   clearCellSelection();
 }
@@ -8042,8 +8067,19 @@ function openMeetingEditor(id = '') {
 function renderMeetingParticipants() {
   const container = document.getElementById('meeting-participants');
   if (!container) return;
-  meetingParticipantHierarchyFilters.search = meetingParticipantSearch;
-  const visible = employees.filter(employee => (!meetingParticipantFilter || String(employee.department || '').trim() === meetingParticipantFilter) && personnelPickerMatches(employee, meetingParticipantHierarchyFilters)).sort(comparePersonnelHierarchy);
+  const valueFor = (employee, field) => String(field === 'section' ? employeeSection(employee) : employee[field] || '').trim();
+  const valuesByField = Object.fromEntries(['department', 'section', 'process', 'team'].map(field => [
+    field,
+    [...new Set(employees.map(employee => valueFor(employee, field)).filter(Boolean))].sort((left, right) => left.localeCompare(right, 'nb', { sensitivity: 'base' })),
+  ]));
+  const search = meetingParticipantSearch.trim().toLocaleLowerCase('nb-NO');
+  const visible = employees.filter(employee => {
+    if (meetingParticipantFilter && valueFor(employee, 'department') !== meetingParticipantFilter) return false;
+    if (['department', 'section', 'process', 'team'].some(field => meetingParticipantHierarchyFilters[field] && valueFor(employee, field) !== meetingParticipantHierarchyFilters[field])) return false;
+    const searchableText = [employee.name, employee.email, employee.role, employee.department, employeeSection(employee), employee.process, employee.team]
+      .filter(Boolean).join(' ').toLocaleLowerCase('nb-NO');
+    return !search || searchableText.includes(search);
+  }).sort(comparePersonnelHierarchy);
   const grouped = new Map();
   visible.forEach(employee => {
     const department = String(employee.department || '').trim() || 'Unassigned department';
@@ -8052,9 +8088,8 @@ function renderMeetingParticipants() {
     if (!grouped.has(key)) grouped.set(key, { department, section, people: [] });
     grouped.get(key).people.push(employee);
   });
-  const filters = ['department', 'section', 'process', 'team'].map(field => `<label>${field[0].toUpperCase()}${field.slice(1)}<select id="meeting-hierarchy-${field}" class="plain-select" onchange="setMeetingHierarchyFilter('${field}',this.value)"></select></label>`).join('');
-  container.innerHTML = `<div class="meeting-participant-toolbar"><label>Search<input type="search" value="${esc(meetingParticipantSearch)}" oninput="searchMeetingParticipants(this.value)"></label>${filters}<button type="button" class="btn btn-sm" onclick="setVisibleMeetingParticipants(true)">Select shown</button><button type="button" class="btn btn-sm" onclick="setVisibleMeetingParticipants(false)">Clear shown</button></div><div class="meeting-participant-summary">${meetingParticipantSelection.size} selected · ${visible.length} shown</div>${[...grouped.values()].map(group=>`<section class="meeting-participant-group"><strong>${esc(group.department)} · ${esc(group.section)}</strong>${group.people.map(employee=>`<label><input type="checkbox" value="${employee.id}" ${meetingParticipantSelection.has(Number(employee.id))?'checked':''} onchange="toggleMeetingParticipant(${employee.id},this.checked)"><span>${esc(employee.name)}</span></label>`).join('')}</section>`).join('')}`;
-  populatePersonnelPickerFilters('meeting-hierarchy', employees, meetingParticipantHierarchyFilters);
+  const filters = ['department', 'section', 'process', 'team'].map(field => `<label>${field[0].toUpperCase()}${field.slice(1)}<select id="meeting-hierarchy-${field}" class="plain-select" onchange="setMeetingHierarchyFilter('${field}',this.value)"><option value="">All</option>${valuesByField[field].map(value => `<option value="${esc(value)}" ${meetingParticipantHierarchyFilters[field] === value ? 'selected' : ''}>${esc(value)}</option>`).join('')}</select></label>`).join('');
+  container.innerHTML = `<div class="meeting-participant-toolbar"><label>Search<input type="search" value="${esc(meetingParticipantSearch)}" oninput="searchMeetingParticipants(this.value)"></label>${filters}<button type="button" class="btn btn-sm" onclick="setVisibleMeetingParticipants(true)">Select shown</button><button type="button" class="btn btn-sm" onclick="setVisibleMeetingParticipants(false)">Clear shown</button></div><div class="meeting-participant-summary">${meetingParticipantSelection.size} selected · ${visible.length} shown</div>${[...grouped.values()].map(group=>`<section class="meeting-participant-group"><strong>${esc(group.department)} · ${esc(group.section)}</strong>${group.people.map(employee=>`<label><input type="checkbox" value="${employee.id}" ${meetingParticipantSelection.has(Number(employee.id))?'checked':''} onchange="toggleMeetingParticipant(${employee.id},this.checked)"><span>${esc(employee.name)}</span></label>`).join('')}</section>`).join('') || '<div class="empty-note">No personnel match the selected filters.</div>'}`;
 }
 async function saveMeeting() {
   const id = document.getElementById('meeting-id').value;
