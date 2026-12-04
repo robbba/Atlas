@@ -617,14 +617,21 @@ function normalizeSpecialDays(value) {
   const oneOff = Array.isArray(source.oneOff) ? source.oneOff : [];
   return {
     recurring: recurring.filter(item => /^(0[1-9]|1[0-2])-([0-2]\d|3[01])$/.test(String(item?.monthDay || ''))).map(item => ({
+      ...normalizeSpecialDayScope(item),
       id: String(item.id || `special-recurring-${Date.now()}-${Math.random()}`),
       monthDay: String(item.monthDay), name: String(item.name || 'Special day'), nonWorking: item.nonWorking !== false, color: normalizeHexColor(item.color, '#ef4444'),
     })),
     oneOff: oneOff.filter(item => /^\d{4}-\d{2}-\d{2}$/.test(String(item?.date || ''))).map(item => ({
+      ...normalizeSpecialDayScope(item),
       id: String(item.id || `special-oneoff-${Date.now()}-${Math.random()}`),
       date: String(item.date), name: String(item.name || 'Special day'), nonWorking: item.nonWorking !== false, color: normalizeHexColor(item.color, '#ef4444'),
     })),
   };
+}
+function normalizeSpecialDayScope(item) {
+  const level = ['department', 'section', 'process', 'team'].includes(item?.scopeLevel) ? item.scopeLevel : '';
+  const path = Array.isArray(item?.scopePath) ? item.scopePath.map(value => String(value || '').trim()).filter(Boolean) : [];
+  return level && path.length ? { scopeLevel: level, scopePath: path } : { scopeLevel: '', scopePath: [] };
 }
 const GRID_YEAR_KEY = 'teamManagerGridYear';
 const GRID_PERIOD_KEY = 'teamManagerGridPeriod';
@@ -841,10 +848,10 @@ function setSettingsReadOnly(readOnly) {
   const isReadOnlyUser = readOnly && hostedMode && hostedUser?.role !== 'admin';
   document.querySelectorAll('#settings-content input, #settings-content select, #settings-content textarea, #settings-content button').forEach(control => {
     if (control.matches('input, select, textarea')) {
-      control.disabled = isReadOnlyUser;
+      control.disabled = isReadOnlyUser && !control.classList.contains('status-entry-control');
       return;
     }
-    if (control.closest('.settings-pane-heading') || control.id === 'set-about-version' || control.classList.contains('settings-tab')) return;
+    if (control.closest('.settings-pane-heading') || control.id === 'set-about-version' || control.classList.contains('settings-tab') || control.classList.contains('status-entry-control') || control.closest('#dsf-swatches')) return;
     if (control.matches('button')) control.hidden = isReadOnlyUser;
   });
   const accessTab = document.getElementById('settings-tab-access');
@@ -1510,6 +1517,7 @@ function openSpecialDaysModal() {
   }
   appSettings.specialDays = normalizeSpecialDays(appSettings.specialDays);
   resetSpecialDayForm();
+  populateSpecialDayScopeLevels();
   toggleSpecialDayFields();
   document.getElementById('special-days-visible').checked = appSettings.specialDaysVisible !== false;
   renderSpecialDaysList();
@@ -1533,9 +1541,46 @@ function resetSpecialDayForm() {
   document.getElementById('special-day-date').value = '';
   document.getElementById('special-day-color').value = '#ef4444';
   document.getElementById('special-day-nonworking').checked = true;
+  document.getElementById('special-day-scope-level').value = '';
+  populateSpecialDayScopeLevels();
   document.getElementById('special-day-save').textContent = 'Add special day';
   document.getElementById('special-day-cancel-edit').style.display = 'none';
   toggleSpecialDayFields();
+}
+function populateSpecialDayScopeLevels() {
+  const select = document.getElementById('special-day-scope-level');
+  if (!select) return;
+  select.innerHTML = `<option value="">Entire organisation</option>${enabledOrganizationHierarchyLevels().map(level => `<option value="${level}">${level[0].toUpperCase()}${level.slice(1)}</option>`).join('')}`;
+  updateSpecialDayScopeUnits();
+}
+function updateSpecialDayScopeUnits(selectedPath = null) {
+  const levelSelect = document.getElementById('special-day-scope-level');
+  const unitSelect = document.getElementById('special-day-scope-unit');
+  if (!levelSelect || !unitSelect) return;
+  const level = levelSelect.value;
+  if (!level) { unitSelect.style.display = 'none'; unitSelect.replaceChildren(); return; }
+  const units = new Map();
+  for (const employee of employees) {
+    const path = hierarchyParentPath(employee, level);
+    const key = JSON.stringify(path);
+    if (!units.has(key)) units.set(key, { path });
+  }
+  const options = [...units.values()].sort((left, right) => left.path.join(' / ').localeCompare(right.path.join(' / '), 'nb', { sensitivity: 'base' }));
+  unitSelect.innerHTML = options.map(unit => `<option value="${esc(JSON.stringify(unit.path))}">${esc(unit.path.join(' / '))}</option>`).join('');
+  unitSelect.style.display = '';
+  if (selectedPath) unitSelect.value = JSON.stringify(selectedPath);
+}
+function specialDayAppliesToEmployee(specialDay, employee) {
+  if (!specialDay?.scopeLevel || !Array.isArray(specialDay.scopePath) || !employee) return true;
+  if (!enabledOrganizationHierarchyLevels().includes(specialDay.scopeLevel)) return false;
+  const path = hierarchyParentPath(employee, specialDay.scopeLevel);
+  return JSON.stringify(path) === JSON.stringify(specialDay.scopePath);
+}
+function specialDayMatchesScheduleScope(specialDay) {
+  const scope = scheduleScopeParts();
+  if (!scope.level) return !specialDay?.scopeLevel;
+  if (!specialDay?.scopeLevel) return true;
+  return employees.some(employee => scheduleEmployeeMatchesScope(employee) && specialDayAppliesToEmployee(specialDay, employee));
 }
 function setSpecialDaysVisibility(visible) {
   appSettings.specialDaysVisible = visible === true;
@@ -1555,7 +1600,7 @@ function renderSpecialDaysList() {
     ...specialDays.recurring.map((item, index) => ({ ...item, kind: 'recurring', value: item.monthDay, index })),
     ...specialDays.oneOff.map((item, index) => ({ ...item, kind: 'oneOff', value: item.date, index })),
   ];
-  list.innerHTML = rows.length ? rows.map(item => `<div class="flex items-center justify-between" style="padding:7px 9px;background:var(--muted-bg);border-radius:6px;font-size:12px"><span class="flex items-center gap-2"><span style="width:9px;height:9px;border-radius:50%;background:${item.color};flex:0 0 auto"></span><span><b>${esc(item.name)}</b> · ${esc(item.kind === 'recurring' ? specialDayDisplayValue(item.value) : item.value)} <span class="muted">(${item.kind === 'recurring' ? 'recurring' : 'one-off'}${item.nonWorking ? ', non-working' : ', highlight only'})</span></span></span><span class="flex gap-2"><button class="icon-btn" type="button" title="Edit" onclick="startEditSpecialDay('${item.kind}',${item.index})">${svgIcon('edit')}</button><button class="icon-btn danger" type="button" title="Remove" onclick="removeSpecialDay('${item.kind}',${item.index})">&times;</button></span></div>`).join('') : '<div class="muted text-sm">No special days added.</div>';
+  list.innerHTML = rows.length ? rows.map(item => `<div class="flex items-center justify-between" style="padding:7px 9px;background:var(--muted-bg);border-radius:6px;font-size:12px"><span class="flex items-center gap-2"><span style="width:9px;height:9px;border-radius:50%;background:${item.color};flex:0 0 auto"></span><span><b>${esc(item.name)}</b> · ${esc(item.kind === 'recurring' ? specialDayDisplayValue(item.value) : item.value)} <span class="muted">(${item.kind === 'recurring' ? 'recurring' : 'one-off'}${item.scopeLevel ? ` · ${esc(item.scopePath.join(' / '))}` : ' · Entire organisation'}${item.nonWorking ? ', non-working' : ', highlight only'})</span></span></span><span class="flex gap-2"><button class="icon-btn" type="button" title="Edit" onclick="startEditSpecialDay('${item.kind}',${item.index})">${svgIcon('edit')}</button><button class="icon-btn danger" type="button" title="Remove" onclick="removeSpecialDay('${item.kind}',${item.index})">&times;</button></span></div>`).join('') : '<div class="muted text-sm">No special days added.</div>';
 }
 function specialDayDisplayValue(monthDay) {
   const [month, day] = String(monthDay || '').split('-');
@@ -1572,6 +1617,9 @@ function startEditSpecialDay(kind, index) {
   document.getElementById('special-day-date').value = kind === 'oneOff' ? item.date : '';
   document.getElementById('special-day-color').value = item.color;
   document.getElementById('special-day-nonworking').checked = item.nonWorking;
+  populateSpecialDayScopeLevels();
+  document.getElementById('special-day-scope-level').value = item.scopeLevel || '';
+  updateSpecialDayScopeUnits(item.scopePath);
   document.getElementById('special-day-save').textContent = 'Save changes';
   document.getElementById('special-day-cancel-edit').style.display = '';
   toggleSpecialDayFields();
@@ -1588,16 +1636,19 @@ async function addSpecialDay() {
     if (day > new Date(2024, month, 0).getDate()) { alert('That month-day is not valid.'); return; }
   }
   const specialDays = normalizeSpecialDays(appSettings.specialDays);
-  const record = { id: `special-${Date.now()}`, name, color: normalizeHexColor(document.getElementById('special-day-color').value, '#ef4444'), nonWorking: document.getElementById('special-day-nonworking').checked };
-  if (kind === 'recurring') { const [day, month] = value.split('-'); record.monthDay = `${month}-${day}`; specialDays.recurring.push(record); }
-  else { record.date = value; specialDays.oneOff.push(record); }
+  const scopeLevel = document.getElementById('special-day-scope-level').value;
+  const scopeUnit = document.getElementById('special-day-scope-unit');
+  const scopePath = scopeLevel && scopeUnit.value ? JSON.parse(scopeUnit.value) : [];
+  if (scopeLevel && !scopePath.length) { alert('Choose an organisational unit for this special day.'); return; }
+  const record = { id: `special-${Date.now()}`, name, color: normalizeHexColor(document.getElementById('special-day-color').value, '#ef4444'), nonWorking: document.getElementById('special-day-nonworking').checked, scopeLevel, scopePath };
+  if (kind === 'recurring') { const [day, month] = value.split('-'); record.monthDay = `${month}-${day}`; }
+  else record.date = value;
   if (editingSpecialDay) {
     const existing = specialDays[editingSpecialDay.kind]?.[editingSpecialDay.index];
     record.id = existing?.id || record.id;
     specialDays[editingSpecialDay.kind].splice(editingSpecialDay.index, 1);
-    if (editingSpecialDay.kind === 'recurring') specialDays.recurring.push(record);
-    else specialDays.oneOff.push(record);
   }
+  specialDays[kind].push(record);
   await mutateState('addSpecialDay', () => {
     appSettings.specialDays = specialDays;
     persistSettings();
@@ -1620,30 +1671,35 @@ async function removeSpecialDay(kind, index) {
   renderSpecialDaysList();
   renderPage();
 }
-function specialDayFor(date) {
+function specialDayFor(date, employee = null) {
   const specialDays = normalizeSpecialDays(appSettings.specialDays);
-  const oneOff = specialDays.oneOff.find(item => item.date === date);
-  if (oneOff) return { ...oneOff, isSpecialDay: true };
-  const recurring = specialDays.recurring.find(item => item.monthDay === date.slice(5));
-  return recurring ? { ...recurring, date, startDate: date, endDate: date, isSpecialDay: true } : null;
+  const candidates = [
+    ...specialDays.oneOff.filter(item => item.date === date),
+    ...specialDays.recurring.filter(item => item.monthDay === date.slice(5)),
+  ].filter(item => employee ? specialDayAppliesToEmployee(item, employee) : specialDayMatchesScheduleScope(item));
+  candidates.sort((left, right) => (right.scopePath?.length || 0) - (left.scopePath?.length || 0));
+  const selected = candidates[0];
+  return selected ? { ...selected, nonWorking: candidates.some(item => item.nonWorking), date, startDate: date, endDate: date, isSpecialDay: true } : null;
 }
-function displayedSpecialDayFor(date) {
-  return appSettings.specialDaysVisible === false ? null : specialDayFor(date);
+function displayedSpecialDayFor(date, employee = null) {
+  return appSettings.specialDaysVisible === false ? null : specialDayFor(date, employee);
 }
-function holidayFor(date) {
+function holidayFor(date, employee = null) {
   const holiday = appSettings.holidays.find(holiday => {
     if (holiday.startDate && holiday.endDate) return date >= holiday.startDate && date <= holiday.endDate;
     return holiday.date === date;
   });
-  return holiday || specialDayFor(date);
+  if (holiday) return holiday;
+  if (employee) return specialDayFor(date, employee);
+  return specialDayFor(date);
 }
-function displayedHolidayFor(date) {
-  if (!showHolidays) return displayedSpecialDayFor(date);
+function displayedHolidayFor(date, employee = null) {
+  if (!showHolidays) return displayedSpecialDayFor(date, employee);
   const holiday = appSettings.holidays.find(item => {
     if (item.startDate && item.endDate) return date >= item.startDate && date <= item.endDate;
     return item.date === date;
   });
-  return holiday || displayedSpecialDayFor(date);
+  return holiday || displayedSpecialDayFor(date, employee);
 }
 function holidayPeriodsForYear(year) {
   const periods = [];
@@ -5863,7 +5919,9 @@ function renderGrid() {
     if (wk !== wLabel) { flushWeek(); wLabel = wk; wCount = 0; }
     wCount++;
     const ds = fmt(d);
-    const holiday = displayedHolidayFor(ds);
+    const scheduleScope = scheduleScopeParts();
+    const scopeEmployees = scheduleScope.level ? employees.filter(scheduleEmployeeMatchesScope) : [];
+    const holiday = scheduleScope.level ? scopeEmployees.map(employee => displayedHolidayFor(ds, employee)).find(Boolean) || displayedHolidayFor(ds) : displayedHolidayFor(ds);
     const holidayIntensity = holiday?.isSpecialDay ? '41%' : '16%';
     const holidayStyle = holiday ? `background:color-mix(in srgb,${holiday.color || '#ef4444'} ${holidayIntensity},var(--surface)) !important;color:${holiday.color || '#ef4444'} !important;${isWknd(d) ? 'filter:brightness(.86);' : ''}` : '';
     dayCells += `<th class="gh-day${isWknd(d) ? ' weekend' : ''}${ds === today ? ' today-col' : ''}${holiday ? ' holiday-col' : ''}" data-date="${ds}" title="${holiday ? esc(holiday.name || 'Holiday') : 'Click to add a special day'}" style="--grid-day-width:${dayColumnWidth}px;${holidayStyle}${planningHorizonStyle(ds)}${planningHorizonHeaderStyle(ds)}top:46px" onclick="openSpecialDayForDate('${ds}')"><span class="dow">${'SMTWTFS'[d.getDay()]}</span>${d.getDate()}</th>`;
@@ -6459,7 +6517,7 @@ function meetingCellEvents(empId, date) {
     && (meeting.participantIds.includes(Number(empId)) || Number(meeting.responsibleId) === Number(empId)));
 }
 function buildEmployeeCell(emp, ds, weekend, isToday) {
-  const holiday = displayedHolidayFor(ds);
+  const holiday = displayedHolidayFor(ds, emp);
   const entry = getEntryObj(`${emp.id}_${ds}`);
   const overtime = overtimeMap[`${emp.id}_${ds}`] || null;
   const cellNote = cellNotesMap[`${emp.id}_${ds}`] || '';
@@ -7443,6 +7501,10 @@ document.addEventListener('click', e => {
 
 // ═══ STATUS MANAGER ══════════════════════════════════════════════════════════
 function openStatusManager() {
+  if (hostedMode && hostedUser?.role === 'viewer') {
+    showToast('Reader accounts cannot manage planner status definitions.', 4000);
+    return;
+  }
   if (!document.getElementById('status-modal')?.classList.contains('open')) {
     if (document.getElementById('settings-modal')?.classList.contains('open')) openSettingsChild('status-modal', 'settings-modal');
     else resetSettingsModalStack();
@@ -7564,8 +7626,15 @@ function startEditDailyStatus(id) {
 async function saveDailyStatus() {
   const label = document.getElementById('dsf-label').value.trim();
   const abbr = document.getElementById('dsf-abbr').value.trim().toUpperCase();
+  if (hostedMode && hostedUser?.role === 'viewer') { showToast('Reader accounts cannot manage daily status definitions.', 4000); return; }
   if (!label || !abbr) { alert('Daily status name and abbreviation are required.'); return; }
   if (statuses.some(status => status.id !== editingDailyStatusId && status.label.toLowerCase() === label.toLowerCase())) { alert('A daily status with this name already exists.'); return; }
+  const before = JSON.stringify(statuses);
+  if (hostedMode && hostedUser?.role === 'planner' && editingDailyStatusId !== null) {
+    showToast('Planner accounts can add new daily statuses but cannot edit existing status definitions.', 5000);
+    return;
+  }
+  let saved = false;
   await mutateState('saveDailyStatus', () => {
   if (editingDailyStatusId !== null) {
     const index = statuses.findIndex(status => status.id === editingDailyStatusId);
@@ -7578,6 +7647,8 @@ async function saveDailyStatus() {
   }
   sortDailyStatuses();
   });
+  saved = JSON.stringify(statuses) !== before;
+  if (!saved) return;
   resetDailyStatusForm();
   renderDailyStatusList();
   if (currentPage === 'grid') renderPage();
@@ -9797,6 +9868,10 @@ async function createCategory() {
 
 // ═══ DELETION ════════════════════════════════════════════════════════════════
 function confirmDelete(kind, id) {
+  if (kind === 'status' && hostedMode && hostedUser?.role === 'planner') {
+    showToast('Planner accounts cannot delete daily status definitions.', 4000);
+    return;
+  }
   const src = kind === 'employee' ? empById(id)
     : kind === 'activity' ? activities.find(a => a.id === id)
     : kind === 'status' ? statuses.find(s => s.id === id)
@@ -9855,17 +9930,17 @@ function rollingDatesFor(startDate = new Date(), daysCount = 30) {
 function weekDatesFor(date = new Date()) {
   return rollingDatesFor(date, 30);
 }
-function isNormalWorkDate(dateString) {
+function isNormalWorkDate(dateString, employee = null) {
   const date = new Date(`${dateString}T00:00:00`);
-  const holiday = holidayFor(dateString);
+  const holiday = holidayFor(dateString, employee);
   return !isWknd(date) && (!holiday || holiday.nonWorking !== true);
 }
-function statusCountsTowardLoadOnDate(status, dateString) {
+function statusCountsTowardLoadOnDate(status, dateString, employee = null) {
   if (!status?.isAbsence) return true;
-  return isNormalWorkDate(dateString);
+  return isNormalWorkDate(dateString, employee);
 }
-function entryCountsTowardLoad(entry, status, dateString) {
-  return !statusEntryIsPlanned(entry) && statusCountsTowardLoadOnDate(status, dateString);
+function entryCountsTowardLoad(entry, status, dateString, employee = null) {
+  return !statusEntryIsPlanned(entry) && statusCountsTowardLoadOnDate(status, dateString, employee);
 }
 function statusLoadMeasure(entry) {
   if (!entry || entry.status === 'at_work') return { units: 0, hours: 0 };
@@ -9950,9 +10025,9 @@ function getEmployeeWorkload(emp, dateStrings = rollingDatesFor(new Date(), 30))
     }
     if (entry) {
       const st = siFor(entry.status);
-      if (!entryCountsTowardLoad(entry, st, ds)) return;
+      if (!entryCountsTowardLoad(entry, st, ds, emp)) return;
       const measure = statusLoadMeasure(entry);
-      if (entryCountsTowardLoad(entry, st, ds)) {
+      if (entryCountsTowardLoad(entry, st, ds, emp)) {
         statusUnits += measure.units;
         timedStatusHours += measure.hours;
         if (st?.isAbsence) { absenceUnits += measure.units; timedAbsenceHours += measure.hours; }
@@ -10000,7 +10075,7 @@ function getEmployeeStaffingLoad(emp, dateStrings) {
   let extraHours = 0;
   let overtimeHours = 0;
   for (const date of dateStrings) {
-    const normalDay = isNormalWorkDate(date);
+    const normalDay = isNormalWorkDate(date, emp);
     if (normalDay) capacityHours += coreHours;
     const intervals = staffingShiftIntervalsFor(emp.id, date);
     const workedHours = intervals.reduce((sum, interval) => sum + Math.max(0, interval.end - interval.start), 0);
@@ -10762,9 +10837,9 @@ function computeSummaryRows(startDate, endDate) {
     const entry = getEntryObj(key);
     if (!entry) continue;
     const status = siFor(entry.status);
-    if (!entryCountsTowardLoad(entry, status, date)) continue;
+    if (!entryCountsTowardLoad(entry, status, date, row.emp)) continue;
     row.counts[entry.status] = (row.counts[entry.status] || 0) + 1;
-      if (entryCountsTowardLoad(entry, status, date)) {
+      if (entryCountsTowardLoad(entry, status, date, row.emp)) {
         row.statusMeasures[entry.status] = addLoadMeasure(row.statusMeasures[entry.status], statusLoadMeasure(entry));
       }
   }

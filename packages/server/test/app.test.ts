@@ -138,8 +138,33 @@ test('only admins may change global organization configuration in planner saves'
     } });
     assert.equal(operationalUpdate.statusCode, 200);
     assert.deepEqual(operationalUpdate.json().document.meetings, [plannerMeetings]);
+
+    const withNewAbsence = operationalUpdate.json().document;
+    const nextStatusId = Number(withNewAbsence.nextStatusId);
+    const newStatus = { id: nextStatusId, key: 'compensatory_leave', label: 'Compensatory leave', abbr: 'CO', color: '#64748b', isAbsence: true, isOutOfOffice: false, requiresApproval: true };
+    const addAbsenceStatus = await app.inject({ method: 'POST', url: '/api/planner', headers: { cookie: plannerCookie }, payload: {
+      expectedRevision: operationalUpdate.json().revision,
+      document: { ...withNewAbsence, savedAt: new Date().toISOString(), statuses: [...withNewAbsence.statuses, newStatus], nextStatusId: nextStatusId + 1 },
+    } });
+    assert.equal(addAbsenceStatus.statusCode, 200);
+    assert.ok(addAbsenceStatus.json().document.statuses.some((status: { key: string }) => status.key === newStatus.key));
+
+    const addedDocument = addAbsenceStatus.json().document;
+    const changedNewStatus = { ...addedDocument.statuses.find((status: { key: string }) => status.key === newStatus.key), label: 'Changed by planner' };
+    const editStatus = await app.inject({ method: 'POST', url: '/api/planner', headers: { cookie: plannerCookie }, payload: {
+      expectedRevision: addAbsenceStatus.json().revision,
+      document: { ...addedDocument, statuses: addedDocument.statuses.map((status: { key: string }) => status.key === newStatus.key ? changedNewStatus : status) },
+    } });
+    assert.equal(editStatus.statusCode, 403);
+
+    const adminStatusUpdate = await app.inject({ method: 'POST', url: '/api/planner', headers: { cookie: adminCookie }, payload: {
+      expectedRevision: addAbsenceStatus.json().revision,
+      document: { ...addedDocument, statuses: addedDocument.statuses.map((status: { key: string }) => status.key === newStatus.key ? changedNewStatus : status) },
+    } });
+    assert.equal(adminStatusUpdate.statusCode, 200);
     const persistedMeetings = await app.inject({ method: 'GET', url: '/api/planner', headers: { cookie: adminCookie } });
     assert.deepEqual(persistedMeetings.json().document.meetings, [plannerMeetings]);
+    assert.ok(persistedMeetings.json().document.statuses.some((status: { key: string }) => status.key === newStatus.key));
     assert.equal(database.getUserById(plannerUser.id)?.role, 'planner');
   } finally {
     await app.close();

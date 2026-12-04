@@ -693,10 +693,50 @@ const plannerOperationalFields = new Set([
   'overtimeMap', 'workScheduleChecksMap', 'shiftRotationMap', 'meetings', 'meetingTypes',
 ]);
 
+function plannerDailyStatusesAreAdditive(current: Record<string, unknown>, next: Record<string, unknown>): boolean {
+  const currentStatuses = Array.isArray(current.statuses) ? current.statuses as Array<Record<string, unknown>> : [];
+  const nextStatuses = Array.isArray(next.statuses) ? next.statuses as Array<Record<string, unknown>> : [];
+  const currentById = new Map(currentStatuses.map(status => [Number(status.id), status]));
+  const nextById = new Map<number, Record<string, unknown>>();
+  const usedIds = new Set(currentById.keys());
+  const usedKeys = new Set(currentStatuses.map(status => String(status.key || '')));
+  const usedLabels = new Set(currentStatuses.map(status => String(status.label || '').trim().toLocaleLowerCase()));
+  let addedCount = 0;
+  let highestAddedId = 0;
+
+  for (const status of nextStatuses) {
+    const id = Number(status.id);
+    if (!Number.isInteger(id) || id < 1 || nextById.has(id)) return false;
+    nextById.set(id, status);
+    const existing = currentById.get(id);
+    if (existing) {
+      if (JSON.stringify(existing) !== JSON.stringify(status)) return false;
+      continue;
+    }
+    const key = String(status.key || '').trim();
+    const label = String(status.label || '').trim();
+    const abbreviation = String(status.abbr || '').trim();
+    if (!key || !label || !abbreviation || usedIds.has(id)
+      || usedKeys.has(key) || usedLabels.has(label.toLocaleLowerCase())) return false;
+    usedIds.add(id);
+    usedKeys.add(key);
+    usedLabels.add(label.toLocaleLowerCase());
+    highestAddedId = Math.max(highestAddedId, id);
+    addedCount += 1;
+  }
+  if (nextStatuses.length < currentStatuses.length || currentStatuses.some(status => !nextById.has(Number(status.id)))) return false;
+  if (!addedCount) return Number(next.nextStatusId || 1) === Number(current.nextStatusId || 1);
+  const currentNextId = Math.max(Number(current.nextStatusId || 1), ...[...currentById.keys()].map(id => id + 1), 1);
+  return Number(next.nextStatusId) === Math.max(currentNextId, highestAddedId + 1)
+    && [...usedIds].filter(id => !currentById.has(id)).length === addedCount
+    && [...usedIds].filter(id => !currentById.has(id)).every(id => id >= currentNextId);
+}
+
 function plannerUpdateIsOperationalOnly(current: Record<string, unknown>, next: Record<string, unknown>): boolean {
+  if (!plannerDailyStatusesAreAdditive(current, next)) return false;
   const keys = new Set([...Object.keys(current), ...Object.keys(next)]);
   for (const key of keys) {
-    if (plannerOperationalFields.has(key)) continue;
+    if (key === 'statuses' || key === 'nextStatusId' || plannerOperationalFields.has(key)) continue;
     if (JSON.stringify(current[key]) !== JSON.stringify(next[key])) return false;
   }
   return true;

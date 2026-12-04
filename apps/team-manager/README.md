@@ -90,7 +90,9 @@ In Grid View, use **Import .ics holidays** in the Holidays section. Standard all
 
 ## Special days and work checks
 
-Settings → Manage Special Days supports recurring dates in `DD-MM` format, such as `04-07`, and one-off dates. Each entry can be edited, colored, and marked as non-working. Special days highlight the date headers, activity grid, employee cells, and a compact Special days row in the Holidays section. Their visual highlighting can be hidden without removing their capacity effect.
+Settings → Manage Special Days supports recurring dates in `DD-MM` format, such as `04-07`, and one-off dates. Each entry can be scoped to the whole organisation or a department, section, process, or team. Scoped highlights appear for matching employees and when the Schedule filter includes that unit. Non-working special days reduce normal capacity only for matching employees; highlight-only days can represent working events such as team building. Special-day highlighting can be hidden without removing its capacity effect.
+
+Settings → **Statuses & Activity Codes** contains **Daily Deviations / Absences** for status definitions used on individual cells. Admins can add, edit, and delete definitions. Planner accounts can add new definitions (including absence and out-of-office codes), but cannot change or remove existing definitions; reader accounts are read-only. New definitions are saved to the hosted planner immediately.
 
 Settings → Work schedule checks allows a boss password to be configured. After unlocking the local boss view, activity cells can be marked as checked against an external time system. Checked cells show a gray overlay and green checkmark only while the boss view is unlocked. The password gates the local UI; it does not encrypt the planner JSON.
 
